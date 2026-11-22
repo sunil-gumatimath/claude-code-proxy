@@ -124,24 +124,25 @@ effort from Claude Code's thinking budget instead.
 
 ### Current free models
 
-Verified against the live Kilo catalog on **2026-11-13** — every model below
+Verified against the live Kilo catalog on **2026-11-22** — every model below
 carries the gateway's own `isFree: true` flag and bills `$0` at check time.
-Kilo's $0 tier rotates (Inkling 2 Small went paid during 2026-11; Beam
-returned to the tier), and some stealth/alpha models can change terms, so
-re-check when a model 404s or 429s.
+Kilo's $0 tier rotates (Inkling 2 Small went paid and North Mini Code /
+Dots 3 Note were retired during 2026-11; Ling 3.2 Flash and Flint v1.0 joined
+the tier), and some stealth/alpha models can change terms, so re-check when a
+model 404s or 429s.
 
 | Model | Context | Input | Tools | Role |
 | --- | --- | --- | --- | --- |
 | `kilo/nvidia/nemotron-3.5-super-vl:free` | 1M | text, image, video | ✓ | **default primary + vision** — Code agent #6 on Kilo's leaderboard, 131K output |
 | `kilo/baidu/ernie-5.5-flash-preview:free` | 1M | text | ✓ | **largest output on the free tier** — 921K, coding/agentic |
+| `kilo/inclusionai/ling-3.2-flash:free` | 1.05M | text, image | ✓ | 262K output, vision-capable |
 | `kilo/stealth/glyph-cluster` | 256K | text | ✓ | stealth reasoning model for coding + long-context analysis, 256K output |
-| `kilo/reflection/beam-free` | 1M | text | ✓ | reflection/agentic, 131K output |
+| `kilo/recursive/flint-v1.0:free` | 262K | text | ✓ | token-efficient agentic, 236K output |
+| `kilo/reflection/beam-free` | 1.05M | text | ✓ | reflection/agentic, 131K output |
 | `kilo/particle-ai/particle-1:free` | 1.05M | text, image | ✓ | agentic coding (post-trained on DeepSeek V4.1 Flash), 131K output |
 | `kilo/nvidia/nemotron-3-ultra-550b-a55b:free` | 1M | text | ✓ | 550B MoE (55B active), orchestration — the `opus` alias target |
 | `kilo/nvidia/nemotron-3.5-lightning:free` | 1M | text | ✓ | fast — the `haiku` alias target |
-| `kilo/cohere/north-mini-code:free` | 256K | text | ✓ | code-specialised |
 | `kilo/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` | 256K | text, image, audio, video | ✓ | omni |
-| `kilo/dots-studio/dots-3-note-preview:free` | 512K | text, image | ✓ | preview (terms may change), 460K output |
 | `kilo/liquid/lfm-3-1.7b:free` | 262K | text | ✓ | compact 1.7B, 8K output — agent/tool-capable |
 | `kilo/openrouter/free` | 200K | text, image | ✓ | OpenRouter free router |
 | `kilo/kilo-auto/free` | 256K | text | ✓ | Kilo's own free router |

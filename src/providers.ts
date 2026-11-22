@@ -58,7 +58,7 @@ export const ANY_REASONING_EFFORT: readonly string[] = [
 
 /**
  * Kilo's free tier. Verified against the live gateway catalog
- * (GET {KILO_BASE_URL}/models, `isFree: true`) on 2026-11-11.
+ * (GET {KILO_BASE_URL}/models, `isFree: true`) on 2026-11-22.
  *
  * `free: true` means the upstream charges $0 today. The tier rotates as
  * providers end promotions and some $0 "stealth/alpha" models change terms —
@@ -127,7 +127,7 @@ const CAPABILITIES: Record<string, ModelCapabilities> = {
 		maxOutput: 256_000,
 	},
 
-	// Baidu / Thinking Machines — newest $0 entrants, with the biggest budgets.
+	// Baidu — newest $0 entrant, with the biggest output budget.
 	"kilo/baidu/ernie-5.5-flash-preview:free": {
 		tools: true,
 		vision: false,
@@ -135,13 +135,27 @@ const CAPABILITIES: Record<string, ModelCapabilities> = {
 		contextLength: 1_024_000,
 		maxOutput: 921_600,
 	},
-	// inkling-2-small was on the $0 tier when the catalog was first verified
-	// (2026-11-11), but the live catalog now prices it
-	// ($0.00000015 / $0.0000005 per token, isFree=false). It is kept here with
-	// `free: false` so the cost gate rejects it even if an operator still has it
-	// in an explicit ALLOWED_MODELS — deleting the entry would let the `-free`
-	// suffix heuristic call it free again. Re-mark `free: true` only if the
-	// gateway returns it to the $0 tier.
+	// InclusionAI — largest free context/output of the current tier, vision-capable.
+	"kilo/inclusionai/ling-3.2-flash:free": {
+		tools: true,
+		vision: true,
+		free: true,
+		contextLength: 1_048_576,
+		maxOutput: 262_144,
+	},
+	// Recursive — token-efficient agentic model, new to the $0 tier.
+	"kilo/recursive/flint-v1.0:free": {
+		tools: true,
+		vision: false,
+		free: true,
+		contextLength: 262_144,
+		maxOutput: 235_929,
+	},
+	// inkling-2-small left Kilo's $0 tier and now bills per token (isFree=false).
+	// It is kept here with `free: false` so the cost gate rejects it even if an
+	// operator still has it in an explicit ALLOWED_MODELS — deleting the entry
+	// would let the `:free` suffix heuristic in isFreeTarget call it free again.
+	// Re-mark `free: true` only if the gateway returns it to the $0 tier.
 	"kilo/thinkingmachines/inkling-2-small:free": {
 		tools: true,
 		vision: true,
@@ -166,21 +180,7 @@ const CAPABILITIES: Record<string, ModelCapabilities> = {
 		maxOutput: 131_072,
 	},
 
-	// Other $0 models (catalog-verified 2026-11-11).
-	"kilo/dots-studio/dots-3-note-preview:free": {
-		tools: true,
-		vision: true,
-		free: true,
-		contextLength: 512_000,
-		maxOutput: 460_800,
-	},
-	"kilo/cohere/north-mini-code:free": {
-		tools: true,
-		vision: false,
-		free: true,
-		contextLength: 256_000,
-		maxOutput: 64_000,
-	},
+	// Other $0 models (catalog-verified 2026-11-22).
 	"kilo/liquid/lfm-3-1.7b:free": {
 		tools: true,
 		vision: false,
