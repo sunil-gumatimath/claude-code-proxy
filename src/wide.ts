@@ -14,10 +14,10 @@
 // creating it at emit time would report a ~1ms turn in the header of a turn
 // that actually took seconds.
 
-import { createLogger, initLogger } from "evlog";
-import { createFsDrain } from "evlog/fs";
 import type { Config } from "./config";
 import { redact } from "./log";
+
+type CreateLoggerFn = typeof import("evlog").createLogger;
 
 /** A wide event is a flat bag of context, emitted once per request. */
 export type WideFields = Record<string, unknown>;
@@ -31,32 +31,53 @@ export interface WideHandle {
 }
 
 let active = false;
+let pending = false;
+/** Bumped by reset so an in-flight lazy import cannot activate afterwards. */
+let generation = 0;
+let createLoggerFn: CreateLoggerFn | undefined;
 
 /**
  * Start the drain. Safe to call on every boot: with both switches off this is
- * a no-op, and a second call after a successful init is ignored so the global
- * logger is never re-pointed at a different destination.
+ * a no-op — and, since evlog is imported lazily, the default configuration
+ * pays no import cost for an opt-in feature (zero runtime dependencies in the
+ * default path, as documented). A second call while loading or loaded is
+ * ignored so the global logger is never re-pointed at another destination.
+ * Requests arriving before the import resolves simply get no wide event.
  */
 export function initWideEvents(config: Config): void {
-	if (active) return;
+	if (active || pending) return;
 	const toFile = config.evlogDrain === "file";
 	if (!toFile && !config.evlogPretty) return;
-	initLogger({
-		// `silent` is what keeps stdout as log.ts prints it; pretty output needs
-		// the console, so the two move together.
-		silent: !config.evlogPretty,
-		pretty: config.evlogPretty,
-		...(toFile
-			? {
-					drain: createFsDrain({
-						dir: config.evlogDir,
-						pretty: false,
-						maxFiles: config.evlogMaxFiles,
-					}),
-				}
-			: {}),
-	});
-	active = true;
+	pending = true;
+	const gen = generation;
+	void (async () => {
+		try {
+			const evlog = await import("evlog");
+			const fs = toFile ? await import("evlog/fs") : undefined;
+			if (gen !== generation) return;
+			evlog.initLogger({
+				// `silent` is what keeps stdout as log.ts prints it; pretty output needs
+				// the console, so the two move together.
+				silent: !config.evlogPretty,
+				pretty: config.evlogPretty,
+				...(toFile && fs
+					? {
+							drain: fs.createFsDrain({
+								dir: config.evlogDir,
+								pretty: false,
+								maxFiles: config.evlogMaxFiles,
+							}),
+						}
+					: {}),
+			});
+			createLoggerFn = evlog.createLogger;
+			active = true;
+		} catch {
+			/* observability must never fail startup */
+		} finally {
+			if (gen === generation) pending = false;
+		}
+	})();
 }
 
 export function wideEventsEnabled(): boolean {
@@ -66,6 +87,9 @@ export function wideEventsEnabled(): boolean {
 /** Drop the module state so a test can re-initialise against a temp dir. */
 export function resetWideEventsForTests(): void {
 	active = false;
+	pending = false;
+	generation++;
+	createLoggerFn = undefined;
 }
 
 /**
@@ -73,11 +97,11 @@ export function resetWideEventsForTests(): void {
  * `handle?.set(...)` and pay nothing in the default configuration.
  */
 export function startWide(initial: WideFields = {}): WideHandle | undefined {
-	if (!active) return undefined;
+	if (!active || !createLoggerFn) return undefined;
 
-	let log: ReturnType<typeof createLogger>;
+	let log: ReturnType<CreateLoggerFn>;
 	try {
-		log = createLogger(sanitizeFields(initial));
+		log = createLoggerFn(sanitizeFields(initial));
 	} catch {
 		return undefined;
 	}

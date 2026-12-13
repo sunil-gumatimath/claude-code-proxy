@@ -160,6 +160,12 @@ interface StreamPumpOptions {
 	 * the model's health.
 	 */
 	onUpstreamFailure?: (reason: string) => void;
+	/**
+	 * Called once when a streamed turn completes fully. The caller's
+	 * header-level success only lifted the cooldown; this is where the
+	 * consecutive-failure count is actually reset.
+	 */
+	onSuccess?: () => void;
 	/** The client's own signal, so a disconnect is never mistaken for a retry. */
 	clientSignal?: AbortSignal;
 	/** Bound on a single SSE line or frame (MAX_BODY_BYTES by default). */
@@ -203,6 +209,7 @@ export function handleStream(upstream: Response, options: StreamPumpOptions): Re
 		detach,
 		retry,
 		onUpstreamFailure,
+		onSuccess,
 		clientSignal,
 		maxBufferBytes = 20 * 1024 * 1024,
 		idleTimeoutMs = 120_000,
@@ -445,6 +452,7 @@ export function handleStream(upstream: Response, options: StreamPumpOptions): Re
 					log(
 						`${colors.green("←")} stream ${colors.dim(model)} complete ${colors.dim(`${elapsed}ms`)} ${colors.dim(requestId)}`,
 					);
+					onSuccess?.();
 					emitCompletion("complete", 200);
 					safeClose(controller);
 					return;

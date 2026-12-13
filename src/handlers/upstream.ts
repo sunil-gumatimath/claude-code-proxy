@@ -25,6 +25,7 @@ import {
 	recordUpstreamTimeout,
 } from "../runtime";
 import type { OpenAIChatRequest } from "../types";
+import { BODY_TOO_LARGE, isBodyError, readStreamLimited } from "./body";
 
 const { green, yellow, dim } = colors;
 
@@ -214,7 +215,10 @@ export async function callUpstream(call: UpstreamCall): Promise<UpstreamOutcome>
 			});
 
 			if (response.ok) {
-				cooldowns.succeed(displayTarget(target));
+				// Headers only: lift any cooldown, but do not reset the
+				// consecutive-failure count — a body-level failure is still
+				// this model's failure and must keep escalating the backoff.
+				cooldowns.clearCooldown(displayTarget(target));
 				recordModelSuccess(displayTarget(target), performance.now() - attemptStarted);
 				clearTimeout(headerTimer);
 				if (attempt > 0) {
@@ -232,7 +236,19 @@ export async function callUpstream(call: UpstreamCall): Promise<UpstreamOutcome>
 				};
 			}
 
-			const errText = await response.text();
+			// Bounded like every other body this proxy buffers: an oversized
+			// error body is dropped, not forwarded or held in memory. Other
+			// read failures (stall, abort) rethrow into the timeout path below.
+			let errText = "";
+			try {
+				errText = await readStreamLimited(
+					response.body,
+					config.maxBodyBytes,
+					config.upstreamTimeoutMs,
+				);
+			} catch (err) {
+				if (!isBodyError(err, BODY_TOO_LARGE)) throw err;
+			}
 			recordUpstreamError(response.status);
 			if (isTransientStatus(response.status)) {
 				cooldowns.fail(

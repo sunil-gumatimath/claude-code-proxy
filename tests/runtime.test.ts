@@ -210,6 +210,43 @@ describe("ModelCooldowns", () => {
 		expect(cooldowns.isCooling("kilo/a")).toBe(false);
 	});
 
+	test("consecutive failures back off exponentially", async () => {
+		const cooldowns = new ModelCooldowns(20);
+		cooldowns.fail("kilo/a");
+		await Bun.sleep(30);
+		expect(cooldowns.isCooling("kilo/a")).toBe(false);
+		// Second consecutive failure (no success between): 40ms, not 20ms.
+		cooldowns.fail("kilo/a");
+		await Bun.sleep(30);
+		expect(cooldowns.isCooling("kilo/a")).toBe(true);
+		await Bun.sleep(25);
+		expect(cooldowns.isCooling("kilo/a")).toBe(false);
+	});
+
+	test("clearCooldown lifts the cooldown but keeps the failure count", async () => {
+		const cooldowns = new ModelCooldowns(20);
+		cooldowns.fail("kilo/a");
+		cooldowns.fail("kilo/a");
+		cooldowns.clearCooldown("kilo/a");
+		expect(cooldowns.isCooling("kilo/a")).toBe(false);
+		// Next failure is the 3rd consecutive: 80ms, not back to base 20ms.
+		cooldowns.fail("kilo/a");
+		await Bun.sleep(30);
+		expect(cooldowns.isCooling("kilo/a")).toBe(true);
+		await Bun.sleep(70);
+		expect(cooldowns.isCooling("kilo/a")).toBe(false);
+	});
+
+	test("a success resets the backoff count", async () => {
+		const cooldowns = new ModelCooldowns(20);
+		cooldowns.fail("kilo/a");
+		cooldowns.fail("kilo/a");
+		cooldowns.succeed("kilo/a");
+		cooldowns.fail("kilo/a");
+		await Bun.sleep(30);
+		expect(cooldowns.isCooling("kilo/a")).toBe(false);
+	});
+
 	test("the table is bounded and evicts the soonest expiry", () => {
 		const cooldowns = new ModelCooldowns(10_000);
 		for (let i = 0; i < 150; i++) cooldowns.fail(`kilo/model-${i}`);
@@ -290,6 +327,22 @@ describe("healthPenalty", () => {
 		expect(aged).toBeLessThan(fresh);
 		expect(aged).toBeGreaterThan(0);
 		expect(stale).toBeLessThan(0.1);
+	});
+
+	test("lifetime successes cannot bury a long failure history", () => {
+		const veteran = healthPenalty({
+			failures: 100,
+			successes: 100_000,
+			latencyMs: 0,
+			ageMs: 0,
+		});
+		const newcomer = healthPenalty({
+			failures: 0,
+			successes: 10,
+			latencyMs: 0,
+			ageMs: 0,
+		});
+		expect(veteran).toBeGreaterThan(newcomer);
 	});
 
 	test("a recorded failure immediately raises that model's penalty", () => {

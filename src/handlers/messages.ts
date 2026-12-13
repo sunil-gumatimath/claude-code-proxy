@@ -16,20 +16,25 @@ import {
 import {
 	beginRequest,
 	getRuntime,
+	recordFallback,
+	recordModelFailure,
 	recordUpstreamError,
 	recordUpstreamTimeout,
 } from "../runtime";
 import { estimateTokens, translateRequest, translateResponse, uid } from "../translate";
 import type { AnthropicMessagesRequest, OpenAIChatResponse } from "../types";
 import { startWide, type WideHandle } from "../wide";
-import { BODY_ABORTED, BODY_TOO_LARGE, isBodyError, readBodyLimited } from "./body";
+import {
+	BODY_ABORTED,
+	BODY_TOO_LARGE,
+	isBodyError,
+	readBodyLimited,
+	readStreamLimited,
+} from "./body";
 import { handleStream } from "./stream";
 import { callUpstream, isAbortError } from "./upstream";
 
 const { cyan, green, bold, dim, yellow } = colors;
-
-/** Sentinel for "the sync body read hit its deadline". */
-const SYNC_BODY_TIMEOUT = Symbol("sync-body-timeout");
 
 const CLIENT_GONE = () => anthropicError(499, "api_error", "Client disconnected.");
 
@@ -40,14 +45,27 @@ export async function handleMessages(req: Request, config: Config): Promise<Resp
 	const wide = startWide({ requestId, method: "POST", path: "/v1/messages" });
 	let releaseSlot: (() => void) | undefined;
 	let finishRequest: (() => void) | undefined;
+	/** True once the stream pump owns the turn (and its wide-event emission). */
+	let handedOff = false;
+	const markWide = (status: number, outcome: string) => {
+		wide?.set({
+			status,
+			outcome,
+			latencyMs: Math.round(performance.now() - startTime),
+		});
+	};
 
 	try {
 		if (!isAuthorized(req, config.proxyApiKey)) {
+			markWide(401, "error");
 			return anthropicError(401, "authentication_error", "Invalid proxy API key.");
 		}
 
 		const body = await parseMessagesBody(req, config);
-		if (body instanceof Response) return body;
+		if (body instanceof Response) {
+			markWide(body.status, body.status === 499 ? "canceled" : "error");
+			return body;
+		}
 
 		const originalModel = body.model || config.defaultModel;
 		const isStream = body.stream === true;
@@ -61,6 +79,7 @@ export async function handleMessages(req: Request, config: Config): Promise<Resp
 		const requestedTarget = resolveTarget(originalModel, body, config);
 		const allowlistReason = explainAllowlistRejection(requestedTarget, config);
 		if (allowlistReason) {
+			markWide(400, "error");
 			return anthropicError(
 				400,
 				"invalid_request_error",
@@ -73,6 +92,7 @@ export async function handleMessages(req: Request, config: Config): Promise<Resp
 		const requestApiKey = config.proxyApiKey ? "" : extractApiKey(req);
 		const targets = buildCandidateTargets(requestedTarget, body, config, requestApiKey);
 		if (!targets.length) {
+			markWide(400, "error");
 			return anthropicError(
 				400,
 				"invalid_request_error",
@@ -96,15 +116,22 @@ export async function handleMessages(req: Request, config: Config): Promise<Resp
 		translated.model = qualifyModel(requestedTarget, config);
 		debug("Translated OpenAI body", translated);
 
-		if (req.signal.aborted) return CLIENT_GONE();
+		if (req.signal.aborted) {
+			markWide(499, "canceled");
+			return CLIENT_GONE();
+		}
 		const runtime = getRuntime(config);
 		releaseSlot = await runtime.limiter.acquire(req.signal);
 		if (!releaseSlot) {
-			return req.signal.aborted
-				? CLIENT_GONE()
-				: rateLimited("Proxy is busy; try again shortly.");
+			if (req.signal.aborted) {
+				markWide(499, "canceled");
+				return CLIENT_GONE();
+			}
+			markWide(429, "error");
+			return rateLimited("Proxy is busy; try again shortly.");
 		}
 		if (req.signal.aborted) {
+			markWide(499, "canceled");
 			releaseSlot();
 			releaseSlot = undefined;
 			return CLIENT_GONE();
@@ -120,7 +147,11 @@ export async function handleMessages(req: Request, config: Config): Promise<Resp
 			requestId,
 		});
 
-		if (!outcome.ok) return outcome.response;
+		if (!outcome.ok) {
+			markWide(outcome.response.status, "error");
+			wide?.set({ routedModel: displayTarget(requestedTarget) });
+			return outcome.response;
+		}
 
 		// `detach` removes the client-abort listener that callUpstream registered.
 		// It must run on every exit path, or the listener outlives the request.
@@ -139,6 +170,7 @@ export async function handleMessages(req: Request, config: Config): Promise<Resp
 			const tried = new Set<string>([displayTarget(target)]);
 			let activeTarget = target;
 
+			handedOff = true;
 			return handleStream(upstream, {
 				model: originalModel,
 				requestId,
@@ -163,6 +195,11 @@ export async function handleMessages(req: Request, config: Config): Promise<Resp
 					// it first.
 					runtime.cooldowns.fail(displayTarget(activeTarget));
 					recordUpstreamError();
+				},
+				onSuccess: () => {
+					// Full body consumed: reset the consecutive-failure count
+					// (headers-ok in callUpstream only lifted the cooldown).
+					runtime.cooldowns.succeed(displayTarget(activeTarget));
 				},
 				retry: async () => {
 					const remaining = targets.filter(
@@ -191,26 +228,84 @@ export async function handleMessages(req: Request, config: Config): Promise<Resp
 			});
 		}
 
-		try {
-			return await handleSync({
-				upstream,
-				model: originalModel,
-				startTime,
+		// Sync attempts loop over the remaining candidates on a body-level
+		// failure (error body, stalled/oversized/malformed body): headers-ok
+		// is not success, and nothing has reached the client yet, so the next
+		// candidate can still serve this turn — mirroring the stream retry.
+		const triedSync = new Set<string>([displayTarget(target)]);
+		let currentUpstream = upstream;
+		let currentTarget = target;
+		let currentDetach = detach;
+		for (;;) {
+			let syncOutcome: SyncOutcome;
+			try {
+				syncOutcome = await handleSync({
+					upstream: currentUpstream,
+					model: originalModel,
+					startTime,
+					requestId,
+					target: displayTarget(currentTarget),
+					timeoutMs: config.upstreamTimeoutMs,
+					maxBodyBytes: config.maxBodyBytes,
+					runtime,
+					wide,
+				});
+			} finally {
+				currentDetach();
+			}
+			if (!syncOutcome.retryable) return syncOutcome.response;
+			const remaining = targets.filter(
+				(candidate) => !triedSync.has(displayTarget(candidate)),
+			);
+			if (!remaining.length) {
+				// Final attempt: attach its failure detail to the wide event
+				// (intermediate attempts deliberately left it unset).
+				if (syncOutcome.error) wide?.set({ error: syncOutcome.error });
+				return syncOutcome.response;
+			}
+			recordFallback();
+			log(
+				`${yellow("↳")} sync body failed for ${dim(displayTarget(currentTarget))}; trying next candidate ${dim(requestId)}`,
+			);
+			const next = await callUpstream({
+				config,
+				signal: req.signal,
+				targets: remaining,
+				body: translated,
+				requestApiKey,
+				requestedProvider: requestedTarget.provider,
 				requestId,
-				controller,
-				target: displayTarget(target),
-				timeoutMs: config.upstreamTimeoutMs,
-				runtime,
-				wide,
 			});
-		} finally {
-			detach();
+			if (!next.ok) {
+				markWide(next.response.status, "error");
+				return next.response;
+			}
+			triedSync.add(displayTarget(next.target));
+			currentUpstream = next.response;
+			currentTarget = next.target;
+			currentDetach = next.detach;
 		}
 	} catch (err) {
+		// Client disconnect mid-body: not a server error, and not the model's
+		// failure either (no cooldown was applied on this path).
+		if (req.signal.aborted && isAbortError(err)) {
+			markWide(499, "canceled");
+			return CLIENT_GONE();
+		}
+		const status = isBodyError(err, BODY_TOO_LARGE)
+			? 413
+			: isBodyError(err, BODY_ABORTED)
+				? 499
+				: 500;
+		markWide(status, status === 499 ? "canceled" : "error");
 		return proxyFailure(err, config);
 	} finally {
 		releaseSlot?.();
 		finishRequest?.();
+		// Streamed turns are emitted by the pump at completion; every other
+		// exit (early rejection, sync final, throw) emits here. Idempotent,
+		// so sync paths that already emitted are unaffected.
+		if (!handedOff) wide?.emit();
 	}
 }
 
@@ -345,104 +440,76 @@ interface SyncArgs {
 	model: string;
 	startTime: number;
 	requestId: string;
-	controller: AbortController;
 	target: string;
 	timeoutMs: number;
+	maxBodyBytes: number;
 	/** Shared limiter + cooldown table, so a stalled body can cool the model. */
 	runtime: ReturnType<typeof getRuntime>;
 	/** Wide event for this turn, emitted once on whichever path finishes it. */
 	wide?: WideHandle;
 }
 
-async function handleSync(args: SyncArgs): Promise<Response> {
+interface SyncOutcome {
+	response: Response;
+	/** Body-level upstream failure: the caller may try the next candidate. */
+	retryable: boolean;
+	/**
+	 * Failure detail for the wide event, attached by the caller only when
+	 * this attempt turns out to be final — a later fallback success must not
+	 * inherit a stale error from an intermediate attempt.
+	 */
+	error?: string;
+}
+
+async function handleSync(args: SyncArgs): Promise<SyncOutcome> {
 	const {
 		upstream,
 		model,
 		startTime,
 		requestId,
-		controller,
 		target,
 		timeoutMs,
+		maxBodyBytes,
 		runtime,
 		wide,
 	} = args;
 
-	// `fetch` resolved on headers, so nothing bounds the body yet. Without this
-	// deadline a non-streaming upstream that stalls mid-body pins its
-	// concurrency slot forever — the streaming path has its own idle timer, but
-	// this one did not, and four stalled syncs wedge the whole proxy.
-	const read = upstream.json();
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	let timedOut = false;
+	// `fetch` resolved on headers, so nothing bounds the body yet. Without a
+	// bounded read a non-streaming upstream that stalls mid-body pins its
+	// concurrency slot forever — the streaming path has its own idle timer,
+	// but this one did not, and four stalled syncs wedge the whole proxy.
+	// Body-level failures are retryable: nothing reached the client yet and
+	// untried candidates remain. Other throws (client abort) propagate.
+	let bodyText: string;
 	try {
-		const deadline = new Promise<never>((_, reject) => {
-			timer = setTimeout(() => {
-				timedOut = true;
-				// Abort first: that is what actually releases the socket.
-				controller.abort("upstream body timeout");
-				reject(SYNC_BODY_TIMEOUT);
-			}, timeoutMs);
-		});
-		const parsed = (await Promise.race([read, deadline])) as OpenAIChatResponse & {
-			error?: { message?: unknown };
-		};
-		debug("OpenAI response", parsed);
-
-		// Some gateways answer HTTP 200 with an error object in the body. Without
-		// this check the proxy would forward a fabricated empty completion.
-		if (parsed.error) {
-			const msg = extractErrorMessage(parsed.error, "Upstream returned an error");
-			// Counted so a gateway that fails this way shows up in
-			// kilo_proxy_upstream_errors_total rather than looking like success.
-			recordUpstreamError(200);
-			error(`Upstream error: ${redact(msg).slice(0, 200)}`);
+		bodyText = await readStreamLimited(upstream.body, maxBodyBytes, timeoutMs);
+	} catch (err) {
+		if (isBodyError(err, BODY_TOO_LARGE)) {
+			runtime.cooldowns.fail(target);
+			recordModelFailure(target);
+			recordUpstreamError();
 			wide?.set({
 				routedModel: target,
 				status: 502,
 				outcome: "upstream_error",
-				error: msg,
 				latencyMs: Math.round(performance.now() - startTime),
 			});
-			wide?.emit();
-			return anthropicError(
-				502,
-				"api_error",
-				`Upstream error: ${truncate(redact(msg), 2000)}`,
-				{
-					"x-request-id": requestId,
-				},
-			);
+			return {
+				retryable: true,
+				error: `Upstream response body exceeded ${maxBodyBytes} bytes`,
+				response: anthropicError(
+					502,
+					"api_error",
+					`Upstream response body exceeded MAX_BODY_BYTES (${maxBodyBytes}).`,
+					{ "x-request-id": requestId },
+				),
+			};
 		}
-
-		const result = translateResponse(parsed, model);
-		const elapsed = (performance.now() - startTime).toFixed(0);
-		log(
-			`${green("←")}   sync ${dim(model)} stop=${result.stop_reason} ` +
-				`in=${result.usage.input_tokens} out=${result.usage.output_tokens} ` +
-				`${dim(`${elapsed}ms`)} ${dim(requestId)}`,
-		);
-		wide?.set({
-			routedModel: target,
-			status: 200,
-			outcome: "complete",
-			stopReason: result.stop_reason,
-			inputTokens: result.usage.input_tokens,
-			outputTokens: result.usage.output_tokens,
-			latencyMs: Number(elapsed),
-		});
-		wide?.emit();
-		return Response.json(result, {
-			headers: {
-				"Content-Type": "application/json",
-				"Cache-Control": "no-store",
-				"x-request-id": requestId,
-			},
-		});
-	} catch (err) {
-		if (err === SYNC_BODY_TIMEOUT || (timedOut && isAbortError(err))) {
+		if (isBodyError(err, BODY_ABORTED)) {
 			// The model stalled mid-body: cool it so the next request prefers a
 			// candidate that is actually answering.
 			runtime.cooldowns.fail(target);
+			recordModelFailure(target);
 			recordUpstreamTimeout();
 			wide?.set({
 				routedModel: target,
@@ -450,20 +517,107 @@ async function handleSync(args: SyncArgs): Promise<Response> {
 				outcome: "timeout",
 				latencyMs: Math.round(performance.now() - startTime),
 			});
-			wide?.emit();
-			return anthropicError(
-				504,
-				"api_error",
-				`Upstream timed out after ${timeoutMs}ms while reading the response body.`,
-			);
+			return {
+				retryable: true,
+				response: anthropicError(
+					504,
+					"api_error",
+					`Upstream timed out after ${timeoutMs}ms while reading the response body.`,
+				),
+			};
 		}
 		throw err;
-	} finally {
-		if (timer) clearTimeout(timer);
-		// If the deadline won, the abandoned read will reject on its own once the
-		// abort lands. Mark it handled so that is not an unhandled rejection.
-		if (timedOut) void read.catch(() => {});
 	}
+
+	let parsed: OpenAIChatResponse & { error?: { message?: unknown } };
+	try {
+		parsed = JSON.parse(bodyText);
+		// Valid JSON, wrong shape (`null`, `[]`, scalars): not a chat
+		// completion, and dereferencing it would throw or fabricate an empty one.
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+			throw new SyntaxError("upstream body is not a JSON object");
+		}
+	} catch {
+		runtime.cooldowns.fail(target);
+		recordModelFailure(target);
+		recordUpstreamError();
+		wide?.set({
+			routedModel: target,
+			status: 502,
+			outcome: "upstream_error",
+			latencyMs: Math.round(performance.now() - startTime),
+		});
+		return {
+			retryable: true,
+			error: "Upstream returned malformed JSON",
+			response: anthropicError(502, "api_error", "Upstream returned malformed JSON.", {
+				"x-request-id": requestId,
+			}),
+		};
+	}
+	debug("OpenAI response", parsed);
+
+	// Some gateways answer HTTP 200 with an error object in the body. Without
+	// this check the proxy would forward a fabricated empty completion.
+	if (parsed.error) {
+		const msg = extractErrorMessage(parsed.error, "Upstream returned an error");
+		// Counted so a gateway that fails this way shows up in
+		// kilo_proxy_upstream_errors_total rather than looking like success.
+		// Cooled + failure-recorded: header success already cleared its
+		// cooldown in callUpstream, and this body just proved it unhealthy.
+		recordUpstreamError(200);
+		runtime.cooldowns.fail(target);
+		recordModelFailure(target);
+		error(`Upstream error: ${redact(msg).slice(0, 200)}`);
+		wide?.set({
+			routedModel: target,
+			status: 502,
+			outcome: "upstream_error",
+			latencyMs: Math.round(performance.now() - startTime),
+		});
+		return {
+			retryable: true,
+			error: msg,
+			response: anthropicError(
+				502,
+				"api_error",
+				`Upstream error: ${truncate(redact(msg), 2000)}`,
+				{
+					"x-request-id": requestId,
+				},
+			),
+		};
+	}
+
+	const result = translateResponse(parsed, model);
+	// Body fully consumed and parsed: this turn genuinely succeeded.
+	runtime.cooldowns.succeed(target);
+	const elapsed = (performance.now() - startTime).toFixed(0);
+	log(
+		`${green("←")}   sync ${dim(model)} stop=${result.stop_reason} ` +
+			`in=${result.usage.input_tokens} out=${result.usage.output_tokens} ` +
+			`${dim(`${elapsed}ms`)} ${dim(requestId)}`,
+	);
+	wide?.set({
+		routedModel: target,
+		status: 200,
+		outcome: "complete",
+		stopReason: result.stop_reason,
+		inputTokens: result.usage.input_tokens,
+		outputTokens: result.usage.output_tokens,
+		latencyMs: Number(elapsed),
+	});
+	wide?.emit();
+	return {
+		retryable: false,
+		response: Response.json(result, {
+			headers: {
+				"Content-Type": "application/json",
+				"Cache-Control": "no-store",
+				"x-request-id": requestId,
+			},
+		}),
+	};
 }
 
 // ── Failure mapping ─────────────────────────────────────────────────────────

@@ -2,6 +2,7 @@
 // handlers/ready.ts — readiness probe: key present, upstream reachable
 // ============================================================================
 
+import { createHash } from "node:crypto";
 import type { Config } from "../config";
 import { getProvider, parseTarget } from "../providers";
 
@@ -39,10 +40,22 @@ export function resetReadyCacheForTests(): void {
  * The probe hits `/models` rather than sending a completion: it costs no tokens,
  * and a 401/403 still proves the gateway itself is reachable.
  */
-export async function handleReady(config: Config, now = Date.now()): Promise<Response> {
+export async function handleReady(
+	config: Config,
+	now = Date.now(),
+	requestApiKey = "",
+): Promise<Response> {
 	const kilo = getProvider(config, "kilo");
 	const qwen = getProvider(config, "qwen");
-	const key = `${kilo.baseUrl}:${Boolean(kilo.apiKey)}:${qwen.baseUrl}:${Boolean(qwen.apiKey)}:${config.defaultModel}`;
+	const defaultProvider = parseTarget(config.defaultModel).provider;
+	// In client-key mode (no configured keys) the caller-supplied key is the
+	// credential a real turn would use — but only for the default provider,
+	// and never when it is actually the proxy secret.
+	const usableRequestKey = !config.proxyApiKey ? requestApiKey : "";
+	const requestKeyTag = usableRequestKey
+		? createHash("sha256").update(usableRequestKey, "utf8").digest("hex").slice(0, 8)
+		: "";
+	const key = `${kilo.baseUrl}:${Boolean(kilo.apiKey)}:${qwen.baseUrl}:${Boolean(qwen.apiKey)}:${config.defaultModel}:${requestKeyTag}`;
 	if (cache && cache.key === key && now - cache.at < CACHE_MS) {
 		return json(cache.body, cache.code);
 	}
@@ -60,13 +73,16 @@ export async function handleReady(config: Config, now = Date.now()): Promise<Res
 
 	// With no credential anywhere the proxy cannot forward anything, and there
 	// is nothing to probe.
-	if (!body.checks.kilo_key && !body.checks.qwen_key) {
+	if (!body.checks.kilo_key && !body.checks.qwen_key && !usableRequestKey) {
 		return json(body, 503);
 	}
 
-	const defaultProvider = parseTarget(config.defaultModel).provider;
 	const providers = defaultProvider === "qwen" ? [qwen, kilo] : [kilo, qwen];
-	const configured = providers.filter((provider) => provider.apiKey);
+	const configured = providers.flatMap((provider) => {
+		const apiKey =
+			provider.apiKey || (provider.name === defaultProvider ? usableRequestKey : "");
+		return apiKey ? [{ baseUrl: provider.baseUrl, apiKey }] : [];
+	});
 	if (configured.length) {
 		const checks = await Promise.all(
 			configured.map((provider) => probe(provider.baseUrl, provider.apiKey)),
@@ -92,10 +108,15 @@ async function probe(baseUrl: string, apiKey: string): Promise<UpstreamCheck> {
 			// gateway to answer headers.
 			signal: AbortSignal.timeout(3000),
 		});
-		if (res.ok) return "ok";
-		// The gateway answered and rejected the credential.
-		if (res.status === 401 || res.status === 403) return "unauthorized";
-		return "unreachable";
+		const kind = res.ok
+			? "ok"
+			: // The gateway answered and rejected the credential.
+				res.status === 401 || res.status === 403
+				? "unauthorized"
+				: "unreachable";
+		// Release the connection for reuse instead of leaving the body unread.
+		void res.body?.cancel().catch(() => {});
+		return kind;
 	} catch {
 		return "unreachable";
 	}

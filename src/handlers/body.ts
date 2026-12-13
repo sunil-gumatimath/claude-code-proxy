@@ -46,8 +46,21 @@ export async function readBodyLimited(
 	if (declared && Number(declared) > maxBytes) {
 		throw new Error(BODY_TOO_LARGE);
 	}
+	return readStreamLimited(req.body, maxBytes, readTimeoutMs);
+}
 
-	const reader = req.body?.getReader();
+/**
+ * Read a byte stream as text with the same byte cap and per-read deadline as
+ * `readBodyLimited`, for bodies that do not arrive as a client `Request`
+ * (upstream error bodies, non-streaming upstream responses). Throws
+ * `BODY_TOO_LARGE` / `BODY_ABORTED`; a reader rejection passes through as-is.
+ */
+export async function readStreamLimited(
+	body: ReadableStream<Uint8Array> | null,
+	maxBytes: number,
+	readTimeoutMs = DEFAULT_BODY_READ_TIMEOUT_MS,
+): Promise<string> {
+	const reader = body?.getReader();
 	if (!reader) return "";
 
 	const chunks: Uint8Array[] = [];

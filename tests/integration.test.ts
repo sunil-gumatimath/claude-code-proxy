@@ -1,8 +1,21 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	mock,
+	test,
+} from "bun:test";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { handleCountTokens, handleMessages } from "../src/handlers/messages";
 import { handleReady, resetReadyCacheForTests } from "../src/handlers/ready";
 import { resetRuntimeForTests } from "../src/runtime";
 import { createServer } from "../src/server";
+import { initWideEvents, resetWideEventsForTests, wideEventsEnabled } from "../src/wide";
 import {
 	collectStream,
 	jsonResponse,
@@ -71,6 +84,143 @@ describe("handleMessages — sync", () => {
 		const json = (await res.json()) as { error: { type: string; message: string } };
 		expect(json.error.type).toBe("api_error");
 		expect(json.error.message).toContain("model overloaded");
+	});
+
+	test("falls back when the primary answers 200 with an error body", async () => {
+		// Audit regression: headers-ok was treated as success, so a body-level
+		// error on the primary returned 502 without trying healthy fallbacks.
+		const cfg = testConfig();
+		let calls = 0;
+		globalThis.fetch = mock(async (_url: any, init: any) => {
+			calls++;
+			const model = JSON.parse(init.body).model as string;
+			return model === "nvidia/nemotron-3.5-super-vl:free"
+				? jsonResponse({ error: { message: "model overloaded" } }, 200)
+				: okBody("fallback worked", "chatcmpl-2");
+		}) as unknown as typeof fetch;
+		const res = await handleMessages(messagesRequest(simpleBody()), cfg);
+		expect(res.status).toBe(200);
+		expect(calls).toBeGreaterThanOrEqual(2);
+		expect(((await res.json()) as any).content[0].text).toBe("fallback worked");
+		const { getRuntime } = await import("../src/runtime");
+		expect(
+			getRuntime(cfg).cooldowns.isCooling("kilo/nvidia/nemotron-3.5-super-vl:free"),
+		).toBe(true);
+	});
+
+	test("falls back when the primary's sync body stalls", async () => {
+		const cfg = testConfig({ upstreamTimeoutMs: 100 });
+		globalThis.fetch = mock(async (_url: any, init: any) => {
+			const model = JSON.parse(init.body).model as string;
+			return model === "nvidia/nemotron-3.5-super-vl:free"
+				? new Response(
+						new ReadableStream<Uint8Array>({
+							start() {
+								/* headers sent, body never arrives */
+							},
+						}),
+						{ status: 200, headers: { "content-type": "application/json" } },
+					)
+				: okBody("via fallback", "chatcmpl-2");
+		}) as unknown as typeof fetch;
+		const res = await handleMessages(messagesRequest(simpleBody()), cfg);
+		expect(res.status).toBe(200);
+		expect(((await res.json()) as any).content[0].text).toBe("via fallback");
+	});
+
+	test("falls back when the primary returns malformed JSON", async () => {
+		globalThis.fetch = mock(async (_url: any, init: any) => {
+			const model = JSON.parse(init.body).model as string;
+			return model === "nvidia/nemotron-3.5-super-vl:free"
+				? new Response("not json{", { status: 200 })
+				: okBody("via fallback", "chatcmpl-2");
+		}) as unknown as typeof fetch;
+		const res = await handleMessages(messagesRequest(simpleBody()), testConfig());
+		expect(res.status).toBe(200);
+		expect(((await res.json()) as any).content[0].text).toBe("via fallback");
+	});
+
+	test("falls back when the primary returns a non-object JSON body", async () => {
+		// `null` is valid JSON but not a chat completion: it must take the same
+		// retryable path as malformed JSON, not a 500 TypeError.
+		for (const body of ["null", "[]"]) {
+			globalThis.fetch = mock(async (_url: any, init: any) => {
+				const model = JSON.parse(init.body).model as string;
+				return model === "nvidia/nemotron-3.5-super-vl:free"
+					? new Response(body, { status: 200 })
+					: okBody("via fallback", "chatcmpl-2");
+			}) as unknown as typeof fetch;
+			const res = await handleMessages(messagesRequest(simpleBody()), testConfig());
+			expect(res.status).toBe(200);
+			expect(((await res.json()) as any).content[0].text).toBe("via fallback");
+		}
+	});
+
+	test("a body-failing primary escalates its cooldown across turns", async () => {
+		// Header-level success must not reset the consecutive-failure count:
+		// turn 2's body failure is the 2nd consecutive failure and must cool
+		// for 2x base, not base again.
+		const cfg = testConfig({ modelCooldownMs: 100 });
+		globalThis.fetch = mock(async (_url: any, init: any) => {
+			const model = JSON.parse(init.body).model as string;
+			return model === "nvidia/nemotron-3.5-super-vl:free"
+				? jsonResponse({ error: { message: "model overloaded" } }, 200)
+				: okBody("via fallback", "chatcmpl-2");
+		}) as unknown as typeof fetch;
+		const { getRuntime } = await import("../src/runtime");
+		const cooling = () =>
+			getRuntime(cfg).cooldowns.isCooling("kilo/nvidia/nemotron-3.5-super-vl:free");
+
+		await handleMessages(messagesRequest(simpleBody()), cfg);
+		expect(cooling()).toBe(true);
+		await Bun.sleep(130); // past the 100ms base
+		expect(cooling()).toBe(false);
+
+		await handleMessages(messagesRequest(simpleBody()), cfg);
+		await Bun.sleep(130); // past base again, inside the escalated 200ms
+		expect(cooling()).toBe(true);
+		await Bun.sleep(120);
+		expect(cooling()).toBe(false);
+	});
+
+	test("a client abort mid-sync-body neither retries nor cools the model", async () => {
+		const cfg = testConfig({ upstreamTimeoutMs: 5000 });
+		const client = new AbortController();
+		let fetchCalled!: () => void;
+		const called = new Promise<void>((resolve) => {
+			fetchCalled = resolve;
+		});
+		let calls = 0;
+		globalThis.fetch = mock(async (_url: any, init: any) => {
+			calls++;
+			fetchCalled();
+			let streamController!: ReadableStreamDefaultController<Uint8Array>;
+			const stream = new ReadableStream<Uint8Array>({
+				start(c) {
+					streamController = c;
+				},
+			});
+			init.signal.addEventListener("abort", () =>
+				streamController.error(new Error("AbortError: socket closed")),
+			);
+			return new Response(stream, { status: 200 });
+		}) as unknown as typeof fetch;
+		const req = new Request("http://127.0.0.1:4181/v1/messages", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify(simpleBody()),
+			signal: client.signal,
+		});
+		const pending = handleMessages(req, cfg);
+		await called;
+		client.abort();
+		const res = await pending;
+		expect(res.status).toBe(499);
+		expect(calls).toBe(1);
+		const { getRuntime } = await import("../src/runtime");
+		expect(
+			getRuntime(cfg).cooldowns.isCooling("kilo/nvidia/nemotron-3.5-super-vl:free"),
+		).toBe(false);
 	});
 
 	test("echoes a safe inbound x-request-id so client and proxy logs line up", async () => {
@@ -168,6 +318,9 @@ describe("handleMessages — sync body deadline", () => {
 	});
 
 	test("a stalled sync body marks the model as cooling down", async () => {
+		const { getMetrics } = await import("../src/runtime");
+		const failuresBefore =
+			getMetrics().modelFailures["kilo/nvidia/nemotron-3.5-super-vl:free"] ?? 0;
 		const cfg = testConfig({ upstreamTimeoutMs: 80, fallbackModels: [] });
 		globalThis.fetch = mock(
 			async () =>
@@ -175,6 +328,11 @@ describe("handleMessages — sync body deadline", () => {
 		) as unknown as typeof fetch;
 		const res = await handleMessages(messagesRequest(simpleBody()), cfg);
 		expect(res.status).toBe(504);
+		// The stall counts as a model failure for health ordering, like every
+		// other retryable body failure.
+		expect(getMetrics().modelFailures["kilo/nvidia/nemotron-3.5-super-vl:free"]).toBe(
+			failuresBefore + 1,
+		);
 		// The next request should not pick the same dead model first.
 		const calls = stubUpstream(() => okBody("second"));
 		await handleMessages(messagesRequest(simpleBody()), cfg);
@@ -284,6 +442,16 @@ describe("handleMessages — fallback", () => {
 		const res = await handleMessages(messagesRequest(simpleBody()), cfg);
 		expect(res.status).toBe(200);
 		expect(models[0]).toBe("nvidia/nemotron-3.5-super-vl:free");
+	});
+
+	test("an oversized upstream error body is not forwarded past MAX_BODY_BYTES", async () => {
+		const cfg = testConfig({ fallbackModels: [], maxBodyBytes: 512 });
+		const bigBody = `${"x".repeat(600)}SENTINEL_TAIL`;
+		stubUpstream(() => textResponse(bigBody, 500));
+		const res = await handleMessages(messagesRequest(simpleBody()), cfg);
+		expect(res.status).toBe(500);
+		const json = (await res.json()) as { error: { message: string } };
+		expect(json.error.message).not.toContain("SENTINEL_TAIL");
 	});
 
 	test("a 400 is returned to the client without burning the fallback chain", async () => {
@@ -1092,6 +1260,55 @@ describe("handleReady", () => {
 		expect(((await res.json()) as Record<string, any>).checks.upstream).toBe("ok");
 	});
 
+	test("a request-supplied key makes it ready in client-key mode", async () => {
+		resetReadyCacheForTests();
+		const auths: string[] = [];
+		globalThis.fetch = mock(async (_url: any, init: any) => {
+			auths.push(init.headers.Authorization);
+			return new Response("{}", { status: 200 });
+		}) as unknown as typeof fetch;
+		const cfg = testConfig({ kiloApiKey: "", qwenApiKey: "" });
+		const res = await handleReady(cfg, Date.now(), "client-supplied-key");
+		expect(res.status).toBe(200);
+		expect(((await res.json()) as Record<string, any>).status).toBe("ready");
+		expect(auths).toEqual(["Bearer client-supplied-key"]);
+	});
+
+	test("the proxy secret is never used as an upstream probe key", async () => {
+		resetReadyCacheForTests();
+		const auths: string[] = [];
+		globalThis.fetch = mock(async (_url: any, init: any) => {
+			auths.push(init.headers.Authorization);
+			return new Response("{}", { status: 200 });
+		}) as unknown as typeof fetch;
+		const cfg = testConfig({
+			kiloApiKey: "",
+			qwenApiKey: "",
+			proxyApiKey: "proxy-secret",
+		});
+		const res = await handleReady(cfg, Date.now(), "proxy-secret");
+		expect(res.status).toBe(503);
+		expect(auths).toEqual([]);
+	});
+
+	test("the /ready route forwards a client-supplied key to the probe", async () => {
+		resetReadyCacheForTests();
+		const auths: string[] = [];
+		globalThis.fetch = mock(async (_url: any, init: any) => {
+			auths.push(init.headers.Authorization);
+			return new Response("{}", { status: 200 });
+		}) as unknown as typeof fetch;
+		const server = createServer(testConfig({ kiloApiKey: "", qwenApiKey: "" }));
+		const res = await server.fetch(
+			new Request("http://127.0.0.1:4181/ready", {
+				headers: { authorization: "Bearer route-client-key" },
+			}),
+		);
+		expect(res.status).toBe(200);
+		expect(auths).toEqual(["Bearer route-client-key"]);
+		server.stop(true);
+	});
+
 	test("reports a rejected credential instead of pretending to be ready", async () => {
 		resetReadyCacheForTests();
 		globalThis.fetch = mock(
@@ -1150,5 +1367,95 @@ describe("prompt caching passthrough", () => {
 				{ type: "text", text: "stable preamble", cache_control: { type: "ephemeral" } },
 			],
 		});
+	});
+});
+
+// ── Wide events on early rejections ──────────────────────────────────────────
+
+describe("wide events", () => {
+	let dir = "";
+
+	beforeAll(async () => {
+		dir = mkdtempSync(join(tmpdir(), "wide-integration-"));
+		resetWideEventsForTests();
+		initWideEvents(testConfig({ evlogDrain: "file", evlogDir: dir, evlogMaxFiles: 3 }));
+		// Init may be asynchronous (lazy evlog load); wait until it is live.
+		for (let i = 0; i < 100 && !wideEventsEnabled(); i++) await Bun.sleep(10);
+	});
+
+	afterAll(() => {
+		resetWideEventsForTests();
+		rmSync(dir, { recursive: true, force: true });
+	});
+
+	async function eventsFor(requestId: string): Promise<Record<string, unknown>[]> {
+		await Bun.sleep(250);
+		const files = readdirSync(dir).filter((f) => f.endsWith(".jsonl"));
+		return files
+			.flatMap((f) => readFileSync(join(dir, f), "utf8").split("\n"))
+			.filter((line) => line.trim())
+			.map((line) => JSON.parse(line) as Record<string, unknown>)
+			.filter((event) => event.requestId === requestId);
+	}
+
+	test("an early rejection (model not permitted) still emits exactly one event", async () => {
+		const res = await handleMessages(
+			messagesRequest(simpleBody({ model: "kilo/some-paid-model" }), {
+				"x-request-id": "wide-early-1",
+			}),
+			testConfig(),
+		);
+		expect(res.status).toBe(400);
+		const events = await eventsFor("wide-early-1");
+		expect(events.length).toBe(1);
+		expect(events[0]!.status).toBe(400);
+	});
+
+	test("a sync success emits exactly one event", async () => {
+		stubUpstream(() => okBody("ok"));
+		const res = await handleMessages(
+			messagesRequest(simpleBody(), { "x-request-id": "wide-sync-1" }),
+			testConfig(),
+		);
+		expect(res.status).toBe(200);
+		const events = await eventsFor("wide-sync-1");
+		expect(events.length).toBe(1);
+		expect(events[0]!.status).toBe(200);
+	});
+
+	test("a fallback success carries no stale error from the failed attempt", async () => {
+		globalThis.fetch = mock(async (_url: any, init: any) => {
+			const model = JSON.parse(init.body).model as string;
+			return model === "nvidia/nemotron-3.5-super-vl:free"
+				? jsonResponse({ error: { message: "model overloaded" } }, 200)
+				: okBody("via fallback", "chatcmpl-2");
+		}) as unknown as typeof fetch;
+		const res = await handleMessages(
+			messagesRequest(simpleBody(), { "x-request-id": "wide-stale-1" }),
+			testConfig(),
+		);
+		expect(res.status).toBe(200);
+		const events = await eventsFor("wide-stale-1");
+		expect(events.length).toBe(1);
+		expect(events[0]!.outcome).toBe("complete");
+		expect(events[0]!.error).toBeUndefined();
+	});
+
+	test("a streaming turn emits exactly one event, at completion", async () => {
+		stubUpstream(() =>
+			sseResponse([
+				'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n',
+				"data: [DONE]\n\n",
+			]),
+		);
+		const res = await handleMessages(
+			messagesRequest(simpleBody({ stream: true }), { "x-request-id": "wide-stream-1" }),
+			testConfig(),
+		);
+		expect(res.status).toBe(200);
+		await collectStream(res);
+		const events = await eventsFor("wide-stream-1");
+		expect(events.length).toBe(1);
+		expect(events[0]!.status).toBe(200);
 	});
 });

@@ -59,9 +59,15 @@ describe("wide events", () => {
 		expect(logFiles()).toEqual([]);
 	});
 
+	async function waitForWideEnabled(): Promise<boolean> {
+		// Lazy loading: init is fire-and-forget, so poll briefly for readiness.
+		for (let i = 0; i < 100 && !wideEventsEnabled(); i++) await Bun.sleep(10);
+		return wideEventsEnabled();
+	}
+
 	test("enabled: one NDJSON line per turn, credentials redacted", async () => {
 		initWideEvents(testConfig({ evlogDrain: "file", evlogDir: dir, evlogMaxFiles: 3 }));
-		expect(wideEventsEnabled()).toBe(true);
+		expect(await waitForWideEnabled()).toBe(true);
 
 		const handle = startWide({ requestId: "req_on", requestModel: "claude-sonnet-4-6" });
 		expect(handle).toBeDefined();
@@ -101,7 +107,19 @@ describe("wide events", () => {
 		expect(event.note).toContain("[REDACTED]");
 	});
 
-	test("a second init is ignored rather than re-pointing the drain", () => {
+	test("a reset during load prevents the pending import from activating", async () => {
+		resetWideEventsForTests();
+		initWideEvents(testConfig({ evlogDrain: "file", evlogDir: dir, evlogMaxFiles: 3 }));
+		resetWideEventsForTests();
+		await Bun.sleep(200);
+		expect(wideEventsEnabled()).toBe(false);
+		expect(startWide({ requestId: "req_after_reset" })).toBeUndefined();
+	});
+
+	test("a second init is ignored rather than re-pointing the drain", async () => {
+		// Re-activate first (the previous test reset during load).
+		initWideEvents(testConfig({ evlogDrain: "file", evlogDir: dir, evlogMaxFiles: 3 }));
+		expect(await waitForWideEnabled()).toBe(true);
 		initWideEvents(testConfig({ evlogDrain: "file", evlogDir: join(dir, "other") }));
 		expect(wideEventsEnabled()).toBe(true);
 		expect(logFiles().length).toBe(1);

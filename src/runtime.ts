@@ -145,7 +145,8 @@ export function healthPenalty(args: {
 	const failureWeight = Math.exp(-age / HEALTH_DECAY_MS);
 	return (
 		args.failures * failureWeight * 3 -
-		args.successes +
+		// Capped: lifetime successes must not bury a long failure history forever.
+		Math.min(args.successes, 50) +
 		Math.min(30, args.latencyMs / 1000)
 	);
 }
@@ -337,7 +338,15 @@ export class RequestLimiter {
  */
 export class ModelCooldowns {
 	private until = new Map<string, number>();
+	/**
+	 * Consecutive failures per model (no success between). Deliberately NOT
+	 * cleared when an entry merely expires: the next attempt is what discovers
+	 * the model still fails, and that failure must back off further. Cleared
+	 * only by `succeed()`.
+	 */
+	private failures = new Map<string, number>();
 	private static readonly MAX_ENTRIES = 100;
+	private static readonly MAX_BACKOFF_MS = 15 * 60_000;
 
 	constructor(private readonly cooldownMs: number) {}
 
@@ -354,11 +363,24 @@ export class ModelCooldowns {
 		// Re-insert so the freshest failure wins for this model, then evict the
 		// entry that expires soonest once the table is full.
 		this.until.delete(model);
-		const ms =
+		const hint =
 			typeof cooldownMs === "number" && Number.isFinite(cooldownMs) && cooldownMs >= 0
 				? cooldownMs
-				: this.cooldownMs;
-		this.until.set(model, Date.now() + ms);
+				: undefined;
+		const count = (this.failures.get(model) ?? 0) + 1;
+		this.failures.delete(model);
+		this.failures.set(model, count);
+		if (this.failures.size > ModelCooldowns.MAX_ENTRIES) {
+			const oldest = this.failures.keys().next();
+			if (!oldest.done) this.failures.delete(oldest.value);
+		}
+		// An explicit hint (Retry-After) replaces the computed backoff; without
+		// one, consecutive failures double the stay-out up to the cap.
+		const computed = Math.min(
+			ModelCooldowns.MAX_BACKOFF_MS,
+			this.cooldownMs * 2 ** Math.min(count - 1, 20),
+		);
+		this.until.set(model, Date.now() + (hint ?? computed));
 		if (this.until.size > ModelCooldowns.MAX_ENTRIES) {
 			let soonestKey: string | undefined;
 			let soonestExpiry = Number.POSITIVE_INFINITY;
@@ -373,6 +395,17 @@ export class ModelCooldowns {
 	}
 
 	succeed(model: string) {
+		this.until.delete(model);
+		this.failures.delete(model);
+	}
+
+	/**
+	 * Lift the cooldown WITHOUT resetting the consecutive-failure count.
+	 * For header-level success, where the body may still fail: the model is
+	 * eligible again immediately, but if the body then fails, the backoff
+	 * escalation continues instead of restarting at the base duration.
+	 */
+	clearCooldown(model: string) {
 		this.until.delete(model);
 	}
 }

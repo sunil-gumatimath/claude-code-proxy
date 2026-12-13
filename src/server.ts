@@ -3,7 +3,7 @@
 // ============================================================================
 
 import type { Server } from "bun";
-import { isAuthorized } from "./auth";
+import { extractApiKey, isAuthorized } from "./auth";
 import { type Config, isLoopbackHost } from "./config";
 import { anthropicError } from "./errors";
 import { handleCountTokens, handleMessages } from "./handlers/messages";
@@ -80,7 +80,8 @@ export function createServer(config: Config): Server<unknown> {
 			path: "/ready",
 			operational: true,
 			cors: true,
-			handler: (_req, cfg) => handleReady(cfg),
+			handler: (req, cfg) =>
+				handleReady(cfg, Date.now(), cfg.proxyApiKey ? "" : extractApiKey(req)),
 		},
 		{
 			method: "GET",
